@@ -77,7 +77,7 @@
       const fail = (why) => { if (!done) { done = true; try { peer.destroy(); } catch (e) { } rej(why); } };
       const t = setTimeout(() => fail('timeout'), 15000);
       peer.on('open', () => {
-        const c = peer.connect(PEER_PREFIX + pin, { reliable: true });
+        const c = peer.connect(PEER_PREFIX + pin, { reliable: true, serialization: 'json' });
         c.on('open', () => { done = true; clearTimeout(t); res({ send: m => c.open && c.send(m), close: () => peer.destroy() }); });
         c.on('data', h.msg);
         c.on('close', () => { if (done) h.close(); });
@@ -115,7 +115,7 @@
     if (!G.strat.length) { G.strat = shuffle(G.discard); G.discard = []; }
     return G.strat.pop();
   }
-  function refill(p) { while (p.hand.length < 5) { const c = drawCard(); if (!c) break; p.hand.push(c); } }
+  function refill(p, mark = true) { p.fresh = []; while (p.hand.length < 5) { const c = drawCard(); if (!c) break; p.hand.unshift(c); if (mark) p.fresh.push(c); } }
 
   async function startHosting(resume) {
     ui.connecting = true; ui.err = ''; render();
@@ -147,7 +147,7 @@
       if (!p) {
         p = G.players[cid] = { cid, name: String(m.name || '外交官').slice(0, 30), animal: ANIMALS.ORDER.includes(m.animal) ? m.animal : 'lion', score: 0, hand: [], connected: true };
         G.order.push(cid);
-        if (G.phase !== 'lobby' && G.phase !== 'ended') refill(p);
+        if (G.phase !== 'lobby' && G.phase !== 'ended') refill(p, false);
       } else {
         p.connected = true;
         if (m.name) p.name = String(m.name).slice(0, 30);
@@ -174,7 +174,7 @@
     const showOwners = G.phase === 'result';
     const v = {
       t: 'state', pin: G.pin, phase: G.phase, host: G.host, settings: G.settings,
-      me: p ? { name: p.name, animal: p.animal, score: p.score, hand: p.hand, pick: r && r.picks[cid] || null } : null,
+      me: p ? { name: p.name, animal: p.animal, score: p.score, hand: p.hand, fresh: p.fresh || [], pick: r && r.picks[cid] || null } : null,
       roster: G.order.map(id => ({ name: G.players[id].name, animal: G.players[id].animal, on: G.players[id].connected })),
       round: r ? {
         n: r.n, sit: r.sit, special: r.special, remain: r.deadline ? Math.max(0, r.deadline - Date.now()) : null,
@@ -190,14 +190,20 @@
     const ranking = G.order.map(id => G.players[id]).map(p => ({ name: p.name, animal: p.animal, score: p.score })).sort((a, b) => b.score - a.score);
     return { ranking, history: G.history };
   }
+  function broadcast() {
+    if (!NET || !G) return;
+    for (const [connId, cid] of Object.entries(connMap)) { try { NET.send(connId, viewFor(cid)); } catch (e) { } }
+  }
   function hostSync() {
     ls.set('dm_host_game', G);
-    for (const [connId, cid] of Object.entries(connMap)) { try { NET.send(connId, viewFor(cid)); } catch (e) { } }
+    broadcast();
     render();
   }
+  // 每 3 秒重送一次完整狀態，避免手機休眠或訊息遺失造成畫面不同步
+  setInterval(() => { if (ui.role === 'host' && G) broadcast(); }, 3000);
   // host actions
   const H = {
-    start() { if (!G.order.length) return toast('還沒有外交官加入'); G.order.forEach(id => refill(G.players[id])); G.phase = 'idle'; hostSync(); },
+    start() { if (!G.order.length) return toast('還沒有外交官加入'); G.order.forEach(id => refill(G.players[id], false)); G.phase = 'idle'; hostSync(); },
     draw() {
       if (!G.sits.length) G.sits = shuffle(D.SITS.map(c => c.id));
       const sit = G.sits.pop();
@@ -245,12 +251,13 @@
   //  CLIENT (外交官)
   // ===================================================================
   async function joinGame(pin, isRetry) {
+    if (NET) { try { NET.close(); } catch (e) { } NET = null; }
     ui.connecting = true; ui.err = ''; if (!isRetry) render();
     try {
       NET = await clientNet(pin, { msg: clientOnMsg, close: clientOnClose });
       me.pin = pin; ls.set('dm_client', me);
       NET.send({ t: 'join', cid: me.cid, name: me.name, animal: me.animal });
-      ui.connecting = false; ui.role = 'player'; ui.screen = 'game'; ui.lost = false; keepAwake(); render();
+      ui.connecting = false; ui.role = 'player'; ui.screen = 'game'; ui.lost = false; lastMsgAt = Date.now(); keepAwake(); render();
     } catch (e) {
       ui.connecting = false; NET = null;
       if (isRetry) { setTimeout(() => ui.lost && joinGame(pin, true), 3000); return; }
@@ -258,8 +265,15 @@
       render();
     }
   }
+  let lastMsgAt = 0, lastKey = '';
   function clientOnMsg(m) {
     if (!m || m.t !== 'state') return;
+    const wasLost = ui.lost;
+    lastMsgAt = Date.now(); if (ui.lost) { ui.lost = false; }
+    // 內容沒有變化（只是定期重送）時不重畫畫面，避免打斷滑動與點選
+    const key = JSON.stringify({ ...m, round: m.round ? { ...m.round, remain: null } : null });
+    if (key === lastKey && !wasLost) { if (m.round && m.phase === 'picking' && m.round.remain !== null) localDeadline = Date.now() + m.round.remain; return; }
+    lastKey = key;
     const prevPhase = S && S.phase, prevRound = S && S.round && S.round.n;
     S = m;
     if (m.round && m.round.remain !== null && m.phase === 'picking') localDeadline = Date.now() + m.round.remain; else localDeadline = null;
@@ -274,6 +288,12 @@
     ui.lost = true; render();
     setTimeout(() => ui.lost && joinGame(me.pin, true), 1500);
   }
+  // 超過 10 秒沒收到主持人的狀態更新，就自動重新連線
+  setInterval(() => {
+    if (ui.role !== 'player' || ui.screen !== 'game' || !me || ui.connecting) return;
+    if (S && S.phase === 'ended') return;
+    if (lastMsgAt && Date.now() - lastMsgAt > 10000 && !ui.lost) { ui.lost = true; render(); joinGame(me.pin, true); }
+  }, 2000);
   function sendPick(card) { if (NET) NET.send({ t: 'pick', card }); }
 
   // ===================================================================
@@ -304,7 +324,7 @@
     const cat = D.CATS[c.cat];
     return `<div class="scard ${o.sel ? 'sel' : ''} ${o.win ? 'win' : ''} ${o.tap ? 'tapcard' : ''}" ${o.tap ? `data-act="${o.tap}" data-i="${o.i}"` : ''}>
       <div class="h"><span>${cat.icon}${c.cat}　${esc(c.catName)}</span><span>${c.id}</span></div>
-      ${o.mine ? '<span class="pill wine mine">我的出牌</span>' : ''}
+      ${o.mine ? '<span class="pill wine mine">我的出牌</span>' : ''}${o.fresh ? '<span class="pill gold mine">新補的牌</span>' : ''}
       <div class="t"><div class="mi">${c.icon}</div><h3>${esc(c.name)}</h3></div>
       <div class="d">${esc(c.desc)}</div>
       <div class="pr"><b>＋ 可能優點</b>${esc(c.pro)}</div>
@@ -347,24 +367,27 @@
     const saved = ls.get('dm_host_game', null);
     const savedClient = ls.get('dm_client', null);
     const isHost = ui.role === 'host';
-    return `<main class="nohdr" style="max-width:560px">
-      <div class="brand"><div class="seal">${UI.users}</div><p class="en">DÉMARCHE</p><p class="zh">外交危機</p><div class="muted">外交情境策略遊戲・線上版</div></div>
-      <div class="section-t">選擇你的身分</div>
+    return `<div class="lux-frame" aria-hidden="true"><i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i></div>
+    <main class="nohdr landing">
+      <div class="hero"><img src="img/logo-full.svg" alt="外交危機 Démarche" class="logo"><div class="tag">外交情境策略遊戲　<span>◆</span>　線上版</div></div>
+      <div class="orn"><span>選擇你的身分</span></div>
       <div class="roles">
-        <button class="role ${isHost ? 'on' : ''}" data-act="role" data-v="host">${UI.crown.replace('class="ic"', 'class="ri"')}<b>主持人</b><span>老師／評審<br>建立遊戲並評選</span></button>
-        <button class="role ${!isHost ? 'on' : ''}" data-act="role" data-v="player">${UI.users.replace('class="ic"', 'class="ri"')}<b>外交官</b><span>玩家<br>以 PIN 碼加入</span></button>
+        <button class="role ${isHost ? 'on' : ''}" data-act="role" data-v="host"><span class="ring">${UI.crown.replace('class="ic"', 'class="ri"')}</span><b>主持人</b><em>CHAIR</em><span class="d">老師／評審<br>建立遊戲並評選</span></button>
+        <button class="role ${!isHost ? 'on' : ''}" data-act="role" data-v="player"><span class="ring">${UI.users.replace('class="ic"', 'class="ri"')}</span><b>外交官</b><em>DIPLOMAT</em><span class="d">玩家<br>以 PIN 碼加入</span></button>
       </div>
-      <div class="field"><label for="nm">你的名字</label><input id="nm" maxlength="30" value="${esc(profile.name)}" placeholder="輸入暱稱" autocomplete="off"></div>
-      <div class="field"><label>選擇代表角色</label><div class="animals">${ANIMALS.ORDER.map(k => `<button class="animal ${profile.animal === k ? 'on' : ''}" data-act="animal" data-v="${k}">${av(k)}${ANIMALS.info(k).zh}</button>`).join('')}</div></div>
-      ${!isHost ? `<div class="field"><label for="pin">遊戲 PIN 碼</label><input id="pin" class="pin" inputmode="numeric" pattern="[0-9]*" maxlength="4" value="${esc(ui.pin ?? (savedClient && savedClient.pin) ?? '')}" placeholder="0000"></div>` : ''}
-      ${ui.err ? `<p style="color:#9A2F25;font-weight:700">${esc(ui.err)}</p>` : ''}
-      <div style="margin-top:18px;display:grid;gap:10px">
+      <div class="orn"><span>你的名字</span></div>
+      <div class="field"><input id="nm" maxlength="30" value="${esc(profile.name)}" placeholder="輸入暱稱" autocomplete="off" aria-label="你的名字"></div>
+      <div class="orn"><span>代表角色</span></div>
+      <div class="animals">${ANIMALS.ORDER.map(k => `<button class="animal ${profile.animal === k ? 'on' : ''}" data-act="animal" data-v="${k}">${av(k)}<span>${ANIMALS.info(k).zh}</span></button>`).join('')}</div>
+      ${!isHost ? `<div class="orn"><span>遊戲 PIN 碼</span></div><div class="field"><input id="pin" class="pin" inputmode="numeric" pattern="[0-9]*" maxlength="4" value="${esc(ui.pin ?? (savedClient && savedClient.pin) ?? '')}" placeholder="0000" aria-label="遊戲 PIN 碼"></div>` : ''}
+      ${ui.err ? `<p class="err">${esc(ui.err)}</p>` : ''}
+      <div class="cta">
         ${isHost
-          ? `<button class="btn block huge" data-act="create" ${ui.connecting ? 'disabled' : ''}>${ui.connecting ? '建立中…' : '建立新遊戲'}</button>
+          ? `<button class="btn block huge lux" data-act="create" ${ui.connecting ? 'disabled' : ''}>${ui.connecting ? '建立中…' : '建立新遊戲'}</button>
              ${saved && saved.phase !== 'ended' ? `<button class="btn block ghost" data-act="resume" ${ui.connecting ? 'disabled' : ''}>繼續主持上一局（PIN ${esc(saved.pin)}）</button>` : ''}`
-          : `<button class="btn block huge wine" data-act="join" ${ui.connecting ? 'disabled' : ''}>${ui.connecting ? '連線中…' : '加入遊戲'}</button>`}
+          : `<button class="btn block huge lux" data-act="join" ${ui.connecting ? 'disabled' : ''}>${ui.connecting ? '連線中…' : '加入遊戲'}</button>`}
       </div>
-      <p class="muted center" style="font-size:.8rem;margin-top:24px">${LOCAL ? '本機測試模式（同一瀏覽器多分頁）' : ''}</p>
+      <div class="colophon">DÉMARCHE　◆　外交危機${LOCAL ? '<br>本機測試模式（同一瀏覽器多分頁）' : ''}</div>
     </main>`;
   }
 
@@ -373,7 +396,7 @@
     const players = G.order.map(id => ({ ...G.players[id], on: G.players[id].connected }));
     let body = '', dk = '';
     if (ph === 'lobby') {
-      body = `<div class="pinbox"><div class="lb">請外交官打開本網址，輸入以下 PIN 碼加入</div><div class="pin">${G.pin}</div><div class="lb">${esc(location.origin + location.pathname)}</div></div>
+      body = `<div class="pinbox"><img src="img/logo-emblem.svg" alt="" class="pinlogo"><div class="lb">請外交官打開本網址，輸入以下 PIN 碼加入</div><div class="pin">${G.pin}</div><div class="lb">${esc(location.origin + location.pathname)}</div></div>
         <div class="section-t">已加入的外交官 <small>${players.length} 位</small></div>${playersHTML(players)}`;
       dk = dock(`<button class="btn huge" data-act="h_start" ${players.length ? '' : 'disabled'}>${UI['player-play']} 開始遊戲</button>`);
     } else if (ph === 'idle') {
@@ -413,8 +436,9 @@
     if (!S) return `<div class="waiting"><div class="spin"></div><div class="big">連線中…</div></div>`;
     const r = S.round; const ph = S.phase;
     const hand = S.me ? S.me.hand : [];
+    const fresh = (S.me && S.me.fresh) || [];
     const handRail = (pickable) => rail('hand', hand.map(id => cardHTML(id, {
-      sel: S.me.pick === id,
+      sel: S.me.pick === id, fresh: fresh.includes(id),
       btn: pickable ? (S.me.pick === id ? `<button class="btn wine" data-act="p_pick" data-v="">${UI.check} 已選擇（點此取消）</button>` : `<button class="btn" data-act="p_pick" data-v="${id}">選這張</button>`) : '',
     })));
     if (ph === 'lobby') {
@@ -439,7 +463,7 @@
     }
     if (ph === 'result') {
       return sitHTML(r.sit, { compact: true }) + (r.special ? specHTML(r.special) : '') + resultRail(r.reveal, r.chosen, r.gain) +
-        `<div class="section-t">我的手牌 <small>已補滿 5 張</small></div>${handRail(false)}`;
+        `<div class="section-t">我的手牌 <small>已補滿 5 張，新牌在最左邊</small></div>${handRail(false)}`;
     }
     if (ph === 'ended') return finalScreen(S.final, false);
     return '';
@@ -458,7 +482,7 @@
         ${h.chosen ? cardHTML(h.chosen.card, { owner: h.chosen, win: true, gain: h.gain }) : '<div class="muted">本回合無人得分</div>'}
       </div>`;
     }).join('');
-    return `<div class="section-t" style="font-size:1.4rem">${UI.trophy} 得分總結</div><div class="podium">${rows || '<div class="muted">沒有外交官</div>'}</div>
+    return `<div class="center"><img src="img/logo-emblem.svg" alt="" class="pinlogo"></div><div class="section-t" style="font-size:1.4rem">${UI.trophy} 得分總結</div><div class="podium">${rows || '<div class="muted">沒有外交官</div>'}</div>
       <div class="section-t" style="font-size:1.3rem;margin-top:28px">本局情境回顧 <small>${f.history.length} 回合</small></div>${hist || '<div class="muted">本局尚未進行任何回合</div>'}
       <div style="margin:24px 0"><button class="btn block ghost" data-act="home">${UI.home} 回到首頁</button></div>`;
   }
@@ -624,7 +648,7 @@
     if (e.target.id === 'pin') ui.pin = e.target.value.replace(/\D/g, '').slice(0, 4);
   });
   window.addEventListener('resize', () => { if (ui.mapOpen) { mz.init = false; render(); } else { const hdr = document.querySelector('.hdr'); if (hdr) document.documentElement.style.setProperty('--hdr', hdr.offsetHeight + 'px'); } });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wakeLock = null; if (ui.screen === 'game') keepAwake(); } });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wakeLock = null; if (ui.screen === 'game') keepAwake(); if (ui.role === 'player' && me && ui.screen === 'game' && (!S || S.phase !== 'ended') && Date.now() - lastMsgAt > 5000) { ui.lost = true; render(); joinGame(me.pin, true); } } });
 
   // ---------- boot ----------
   const savedClient = ls.get('dm_client', null);

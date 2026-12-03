@@ -35,7 +35,7 @@
 index.html        入口
 css/style.css     版面樣式（固定白色背景，不受手機深色模式影響）
 js/app.js         遊戲邏輯、連線、畫面
-js/data.js        卡牌內容（80 張策略卡、40 張情境卡、6 張特殊事件卡）與世界地圖
+js/data.js        卡牌內容（120 張策略卡、40 張情境卡、6 張特殊事件卡）與世界地圖
 js/animals.js     10 位正裝動物外交官角色
 js/peerjs.min.js  PeerJS 連線函式庫（MIT License）
 ```
