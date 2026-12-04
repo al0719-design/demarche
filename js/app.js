@@ -369,7 +369,8 @@
     const isHost = ui.role === 'host';
     return `<div class="lux-frame" aria-hidden="true"><i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i></div>
     <main class="nohdr landing">
-      <div class="hero"><img src="img/logo-full.svg" alt="外交危機 Démarche" class="logo"><div class="tag">外交情境策略遊戲　<span>◆</span>　線上版</div></div>
+      <div class="hero"><div class="book" role="img" aria-label="外交危機 Démarche"><span class="band" style="top:16%"></span><span class="band" style="top:40%"></span><span class="band" style="top:64%"></span><span class="band" style="top:86%"></span><div class="gilt"><i class="a"></i><i class="b"></i><i class="c"></i><i class="d"></i></div>
+        <div class="in"><img src="img/logo-emblem.svg" alt="" class="emb"><div class="ttl foil">DÉMARCHE</div><div class="rule"></div><div class="zh foil">外交危機</div><div class="sub">THE GAME OF DIPLOMATIC CRISIS</div></div><div class="ed">外交情境策略遊戲・線上版</div></div></div>
       <div class="orn"><span>選擇你的身分</span></div>
       <div class="roles">
         <button class="role ${isHost ? 'on' : ''}" data-act="role" data-v="host"><span class="ring">${UI.crown.replace('class="ic"', 'class="ri"')}</span><b>主持人</b><em>CHAIR</em><span class="d">老師／評審<br>建立遊戲並評選</span></button>
